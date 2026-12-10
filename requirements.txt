@@ -6,7 +6,9 @@ python-dotenv>=0.20.0
 tzdata>=2024.1
 
 # Scraping
-playwright>=1.45.0
+# Pin the Playwright release from the last full successful daily run.
+# An unpinned upgrade downloads a new Chrome build on later Actions runs.
+playwright==1.65.0
 scrapling[fetchers]>=0.4.9,<0.5.0
 selenium>=4.0.0
 scrapy>=2.7.0

@@ -264,6 +264,124 @@ def test_scrape_all_does_not_swallow_session_failure_in_category_loop(monkeypatc
     browser.close.assert_called_once()
 
 
+def test_rejected_storage_state_retries_in_a_cookie_only_context(monkeypatch):
+    """A locked storage state must not hide a separately configured cookie session."""
+    scraper = TrendingScraper()
+    blocked = make_page(url="https://x.com/account/access")
+    ready = make_page(url="https://x.com/i/jf/global-trending/home", ready=True, tweets=1)
+    contexts = []
+
+    def new_context(**kwargs):
+        ctx = MagicMock()
+        ctx.new_page.return_value = blocked if kwargs.get("storage_state") else ready
+        contexts.append((kwargs, ctx))
+        return ctx
+
+    browser = MagicMock()
+    browser.new_context.side_effect = new_context
+    storage_state = {"cookies": [{"name": "auth_token", "value": "state"}], "origins": []}
+    cookies = [{"name": "auth_token", "value": "cookie", "domain": ".x.com", "path": "/"}]
+    monkeypatch.setattr(scraper, "_storage_state", lambda: storage_state)
+    monkeypatch.setattr(scraper, "_playwright_cookies", lambda: cookies)
+    monkeypatch.setattr(settings, "COUNTRIES", ["Global"])
+    monkeypatch.setattr(settings, "CATEGORIES", [])
+    tweet = {
+        "tweet_url": "https://x.com/u/status/1",
+        "author": "creator",
+        "created_at": "2026-12-10T00:00:00+00:00",
+        "content": "from cookies",
+    }
+    monkeypatch.setattr(scraper, "_collect_category_tweets", lambda page: [tweet] if page is ready else [])
+
+    data = {"Global": {"Technology": [{"tweets": [{"content": "stale"}]}]}}
+    scraper._scrape_with_browser(browser, data)
+
+    assert contexts[0][0]["storage_state"] is storage_state
+    assert "storage_state" not in contexts[1][0]
+    contexts[0][1].add_cookies.assert_not_called()
+    contexts[1][1].add_cookies.assert_called_once_with(cookies)
+    contexts[0][1].close.assert_called_once()
+    contexts[1][1].close.assert_called_once()
+    assert data["Global"]["Technology"] == []
+    assert data["Global"]["Global Trending"][0]["tweets"] == [tweet]
+
+
+def test_page_layout_failure_does_not_switch_to_cookies(monkeypatch):
+    scraper = TrendingScraper()
+    browser = MagicMock()
+    monkeypatch.setattr(scraper, "_storage_state", lambda: {"cookies": [], "origins": []})
+    monkeypatch.setattr(scraper, "_playwright_cookies", lambda: [{"name": "auth_token", "value": "cookie"}])
+    calls = []
+
+    def collect(browser, data, storage_state, cookies):
+        calls.append(storage_state)
+        raise scraper_module.ScrapeError(
+            "X trending category navigation failed for Technology (Global)"
+        )
+
+    monkeypatch.setattr(scraper, "_collect_with_context", collect)
+
+    with pytest.raises(scraper_module.ScrapeError, match="category navigation"):
+        scraper._scrape_with_browser(browser, {"Global": {}})
+
+    assert len(calls) == 1
+
+
+def test_http_block_retries_with_cookies_instead_of_waiting(monkeypatch):
+    scraper = TrendingScraper()
+    blocked = make_page(url="https://x.com/i/jf/global-trending/home")
+    blocked.goto.return_value = MagicMock(status=403)
+    ready = make_page(url="https://x.com/i/jf/global-trending/home", ready=True, tweets=1)
+    ready.goto.return_value = MagicMock(status=200)
+    contexts = []
+
+    def new_context(**kwargs):
+        ctx = MagicMock()
+        ctx.new_page.return_value = blocked if kwargs.get("storage_state") else ready
+        contexts.append(ctx)
+        return ctx
+
+    browser = MagicMock()
+    browser.new_context.side_effect = new_context
+    cookies = [{"name": "auth_token", "value": "cookie", "domain": ".x.com", "path": "/"}]
+    monkeypatch.setattr(scraper, "_storage_state", lambda: {"cookies": [], "origins": []})
+    monkeypatch.setattr(scraper, "_playwright_cookies", lambda: cookies)
+    monkeypatch.setattr(settings, "COUNTRIES", ["Global"])
+    monkeypatch.setattr(settings, "CATEGORIES", [])
+    tweet = {
+        "tweet_url": "https://x.com/u/status/9",
+        "author": "creator",
+        "created_at": "2026-12-10T00:00:00+00:00",
+        "content": "from cookies",
+    }
+    monkeypatch.setattr(scraper, "_collect_category_tweets", lambda page: [tweet])
+
+    scraper._scrape_with_browser(browser, {"Global": {}})
+
+    blocked.goto.assert_called_once()
+    ready.get_by_text.return_value.wait_for.assert_called()
+    contexts[1].add_cookies.assert_called_once_with(cookies)
+
+
+def test_rejected_storage_state_without_cookies_is_not_retried(monkeypatch):
+    scraper = TrendingScraper()
+    browser = MagicMock()
+    monkeypatch.setattr(scraper, "_storage_state", lambda: {"cookies": [], "origins": []})
+    monkeypatch.setattr(scraper, "_playwright_cookies", lambda: [])
+    calls = []
+
+    def collect(browser, data, storage_state, cookies):
+        calls.append(cookies)
+        raise scraper_module.ScrapeError("X redirected to /account/access")
+
+    monkeypatch.setattr(scraper, "_collect_with_context", collect)
+
+    with pytest.raises(scraper_module.ScrapeError, match="account/access"):
+        scraper._scrape_with_browser(browser, {"Global": {}})
+
+    assert calls == [[]]
+
+
 def test_scrape_all_keeps_nonempty_results_and_closes_browser(monkeypatch):
     scraper = TrendingScraper()
     page = make_page(ready=True)

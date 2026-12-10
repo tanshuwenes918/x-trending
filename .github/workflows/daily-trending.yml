@@ -48,7 +48,10 @@ concurrency:
 
 jobs:
   scrape:
-    runs-on: ubuntu-latest
+    # Leave the X_TRENDING_RUNNER variable unset to keep GitHub-hosted runners.
+    # Set it to a self-hosted runner label after that runner is online. X often
+    # re-challenges sessions that only ever run on GitHub-hosted datacenter IPs.
+    runs-on: ${{ vars.X_TRENDING_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     outputs:
       failure_stage: ${{ steps.scrape.outputs.failure_stage || steps.retry.outputs.failure_stage }}

@@ -173,7 +173,7 @@ def write_failure_outputs(stage: str, error: Exception) -> None:
     reason = reasons[stage]
     if stage == "X 抓取" and any(
         marker in str(error).lower()
-        for marker in ("/account/access", "cloudflare", "requires login")
+        for marker in ("/account/access", "cloudflare", "requires login", "refused the trending page")
     ):
         reason = (
             "当前抓取账号需要重新登录或完成验证；"
