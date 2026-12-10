@@ -88,7 +88,7 @@ def test_pipeline_reports_the_actual_failed_stage_without_exception_data(
     assert "private.invalid" not in output
 
 
-@pytest.mark.parametrize("marker", ["/account/access", "Cloudflare", "X requires login"])
+@pytest.mark.parametrize("marker", ["/account/access", "Cloudflare", "X requires login", "refused the trending page"])
 def test_x_verification_failure_has_an_actionable_safe_reason(pipeline, marker):
     pipeline.scraper.scrape_all.side_effect = RuntimeError(f"{marker} token=private-value")
 

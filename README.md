@@ -106,7 +106,7 @@ https://github.com/tanshuwenes918/x-trending/actions/runs/123456789/job/98765432
 | `FEISHU_WEBHOOK_URL` | 日报和失败告警共用的飞书机器人地址。 |
 | `FEISHU_SECRET` | 可选；机器人开启签名校验时填写。 |
 
-X 登录配置至少需要一种。**`X_STORAGE_STATE_B64` 优先于 `X_COOKIES`**：同时配置时，旧 Cookie 请求头会被跳过，不会混入 storage state。仅更新 `X_COOKIES` 无法修复一个已经失效的 storage state。
+X 登录配置至少需要一种。**`X_STORAGE_STATE_B64` 先单独使用**：同时配置时，Cookie 不会混进 storage state 的浏览器。若 X 拒绝该会话（账号验证、登录页或浏览器验证），任务会关闭这个浏览器，再用只注入 `X_COOKIES` 的新浏览器重试一次。因此，只更新 `X_COOKIES` 可以接上一个已经失效的 storage state。两次都来自同一个被锁定的账号时，仍需按下一节重新导出。页面结构或分类打不开不属于登录失败，不会改用另一套凭据。
 
 不要将 API Key、Cookie、登录状态、机器人地址放进仓库、普通 Variables、截图或群消息中。
 
@@ -141,6 +141,16 @@ gh secret set X_STORAGE_STATE_B64 --repo tanshuwenes918/x-trending < outputs/x_s
 脚本不另行生成 `X_COOKIES` 请求头；需同步此备用配置时，由维护人从同一会话导出。JSON、Base64 文件和浏览器 profile 都包含登录凭据，请保留在本机；`outputs/` 已被 Git 忽略。
 
 X 会话可能失效，也可能因账号或运行环境被要求再次验证。本地导出成功不能保证云端长期不再触发验证；仍需以实际 Actions 运行结果为准。
+
+GitHub 托管的 `ubuntu-latest` 使用数据中心 IP。同一套登录状态可以在这种环境里完整跑通一次，下一次定时运行就被转到 `/account/access`。日志里若已有 `Using X Playwright storage state`，随后就是该跳转，说明代码和依赖已跑起来，卡在 X 的账号验证，而不是安装或测试。日志若是 `X refused the trending page (HTTP 403)`，则趋势页正文没有返回，同样先在普通浏览器确认页面能打开，再更新登录状态或改用自托管 runner。
+
+若刷新 Secrets 后仍然隔天失败，把抓取改到一台已经能打开趋势页的自托管 runner：
+
+1. 在仓库 **Settings → Actions → Runners** 注册 runner，并给它一个标签，例如 `x-scraper`。
+2. 在 **Settings → Secrets and variables → Actions → Variables** 新增 `X_TRENDING_RUNNER`，值填这个标签。变量留空时仍使用 `ubuntu-latest`。不要在 runner 尚未在线时填写，否则任务会一直排队。
+3. 在这台机器上重新导出登录状态，更新 `X_STORAGE_STATE_B64`。失败告警任务仍在 GitHub 托管 runner 上发送，不依赖这台机器。
+
+当前抓取不使用 X 官方 API，也不需要付费 API 档位。官方趋势接口不能提供现在这份分类推文和互动数；在浏览器会话可用之前，定时任务会继续失败并发送飞书告警。
 
 ### 更换或恢复模型 API
 

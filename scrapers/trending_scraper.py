@@ -58,6 +58,37 @@ class TrendingScraper:
         return data
 
     def _scrape_with_browser(self, browser, data) -> None:
+        storage_state = self._storage_state()
+        cookies = self._playwright_cookies()
+        if storage_state and cookies:
+            logger.info(
+                "X_COOKIES is also configured and will be tried only if this storage state is rejected"
+            )
+        try:
+            self._collect_with_context(
+                browser,
+                data,
+                storage_state=storage_state,
+                cookies=[] if storage_state else cookies,
+            )
+        except ScrapeError as exc:
+            # Keep the two credentials in separate browser contexts. A rejected
+            # storage state used to discard X_COOKIES for the whole run, so a
+            # newer cookie secret could never recover a locked saved session.
+            if not (storage_state and cookies and self._session_rejected(exc)):
+                raise
+            logger.warning(
+                "X rejected the storage state; retrying once with X_COOKIES only"
+            )
+            self._clear_scraped_data(data)
+            self._collect_with_context(
+                browser,
+                data,
+                storage_state=None,
+                cookies=cookies,
+            )
+
+    def _collect_with_context(self, browser, data, storage_state, cookies) -> None:
         from config.settings import CATEGORIES, COUNTRIES, HOMEPAGE_CATEGORY, X_EXPLORE_URL
 
         context_options = {
@@ -65,78 +96,111 @@ class TrendingScraper:
             "locale": "en-US",
             "timezone_id": "Asia/Shanghai",
         }
-        storage_state = self._storage_state()
         if storage_state:
             logger.info("Using X Playwright storage state")
             context_options["storage_state"] = storage_state
 
         context = browser.new_context(**context_options)
-        cookies = self._playwright_cookies()
-        if cookies and not storage_state:
-            logger.info("Injecting %d X cookies", len(cookies))
-            context.add_cookies(cookies)
-        elif cookies and storage_state:
-            logger.info("Skipping X_COOKIES because X storage state is configured")
+        try:
+            if cookies and not storage_state:
+                logger.info("Injecting %d X cookies", len(cookies))
+                context.add_cookies(cookies)
 
-        page = context.new_page()
-        logger.info("Opening %s", X_EXPLORE_URL)
-        page.goto(X_EXPLORE_URL, wait_until="domcontentloaded", timeout=60000)
-        self._wait_for_global_trending_ready(page)
-        logger.info("Loaded X page: %s", page.url)
+            page = context.new_page()
+            logger.info("Opening %s", X_EXPLORE_URL)
+            response = page.goto(X_EXPLORE_URL, wait_until="domcontentloaded", timeout=60000)
+            self._raise_if_http_blocked(response)
+            self._wait_for_global_trending_ready(page)
+            logger.info("Loaded X page: %s", page.url)
 
-        # The default feed contains major stories that may not be repeated in
-        # any of the category feeds. Capture it before clicking away from it.
-        homepage_tweets = self._collect_category_tweets(page)
-        self._assert_page_accessible(page)
-        if not homepage_tweets:
+            # The default feed contains major stories that may not be repeated in
+            # any of the category feeds. Capture it before clicking away from it.
+            homepage_tweets = self._collect_category_tweets(page)
+            self._assert_page_accessible(page)
+            if not homepage_tweets:
+                raise ScrapeError(
+                    "X trending homepage returned no usable tweets. "
+                    "Check the page and extraction before sending a partial report."
+                )
+            if not any(tweet.get("author") and self._valid_created_at(tweet.get("created_at")) for tweet in homepage_tweets):
+                raise ScrapeError(
+                    "X trending homepage tweets are missing valid author/timestamp metadata. "
+                    "Check extraction before sending a partial report."
+                )
+            for rank, tweet in enumerate(homepage_tweets, start=1):
+                tweet["homepage_rank"] = rank
+            logger.info("Collected %d tweets for the trending homepage", len(homepage_tweets))
+            # The configured landing page is global; do not mislabel it as a
+            # country-specific feed when additional countries are configured.
+            data.setdefault("Global", {})[HOMEPAGE_CATEGORY] = [{
+                "trending_term": HOMEPAGE_CATEGORY,
+                "tweets": homepage_tweets,
+                "scraped_at": datetime.now(timezone.utc).isoformat(),
+            }]
+
+            for country in COUNTRIES:
+                for category in CATEGORIES:
+                    try:
+                        data[country][category] = self.scrape_country_category(
+                            country, category, page=page,
+                        )
+                    except ScrapeError:
+                        # Authentication/challenge failures invalidate the run, even
+                        # if an earlier category happened to return some tweets.
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed scraping country=%s category=%s: %s",
+                            country, category, exc, exc_info=True,
+                        )
+                        data[country][category] = []
+
+            if CATEGORIES and not any(
+                trend.get("tweets")
+                for country in COUNTRIES
+                for category in CATEGORIES
+                for trend in data[country][category]
+            ):
+                raise ScrapeError(
+                    "X trending category navigation returned no tweets in every configured category. "
+                    "Only the homepage was collected; refusing to send an incomplete daily report. "
+                    "Check the category navigation and page layout, not just the login session."
+                )
+        finally:
+            context.close()
+
+    @staticmethod
+    def _raise_if_http_blocked(response) -> None:
+        """Fail immediately when X returns an empty block instead of a page."""
+        status = getattr(response, "status", None)
+        if status in {401, 403, 429}:
             raise ScrapeError(
-                "X trending homepage returned no usable tweets. "
-                "Check the page and extraction before sending a partial report."
+                f"X refused the trending page (HTTP {status}). "
+                "The runner was blocked or the login session was not accepted. "
+                "Confirm the trending page loads in a normal browser, then refresh "
+                "X_STORAGE_STATE_B64 or X_COOKIES."
             )
-        if not any(tweet.get("author") and self._valid_created_at(tweet.get("created_at")) for tweet in homepage_tweets):
-            raise ScrapeError(
-                "X trending homepage tweets are missing valid author/timestamp metadata. "
-                "Check extraction before sending a partial report."
-            )
-        for rank, tweet in enumerate(homepage_tweets, start=1):
-            tweet["homepage_rank"] = rank
-        logger.info("Collected %d tweets for the trending homepage", len(homepage_tweets))
-        # The configured landing page is global; do not mislabel it as a
-        # country-specific feed when additional countries are configured.
-        data.setdefault("Global", {})[HOMEPAGE_CATEGORY] = [{
-            "trending_term": HOMEPAGE_CATEGORY,
-            "tweets": homepage_tweets,
-            "scraped_at": datetime.now(timezone.utc).isoformat(),
-        }]
 
-        for country in COUNTRIES:
-            for category in CATEGORIES:
-                try:
-                    data[country][category] = self.scrape_country_category(
-                        country, category, page=page,
-                    )
-                except ScrapeError:
-                    # Authentication/challenge failures invalidate the run, even
-                    # if an earlier category happened to return some tweets.
-                    raise
-                except Exception as exc:
-                    logger.warning(
-                        "Failed scraping country=%s category=%s: %s",
-                        country, category, exc, exc_info=True,
-                    )
-                    data[country][category] = []
-
-        if CATEGORIES and not any(
-            trend.get("tweets")
-            for country in COUNTRIES
-            for category in CATEGORIES
-            for trend in data[country][category]
-        ):
-            raise ScrapeError(
-                "X trending category navigation returned no tweets in every configured category. "
-                "Only the homepage was collected; refusing to send an incomplete daily report. "
-                "Check the category navigation and page layout, not just the login session."
+    @staticmethod
+    def _session_rejected(exc: BaseException) -> bool:
+        text = str(exc).lower()
+        return any(
+            marker in text
+            for marker in (
+                "/account/access",
+                "requires login",
+                "cloudflare",
+                "browser verification",
+                "refused the trending page",
             )
+        )
+
+    @staticmethod
+    def _clear_scraped_data(data: Dict[str, Dict[str, List[Dict[str, Any]]]]) -> None:
+        for categories in data.values():
+            if isinstance(categories, dict):
+                for key in list(categories):
+                    categories[key] = []
 
     def scrape_country_category(
         self,
